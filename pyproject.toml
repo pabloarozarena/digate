@@ -11,7 +11,7 @@ requires-python = ">=3.10"
 dependencies = ["numpy>=1.24", "torch>=2.0", "h5py>=3.8", "pandas>=2.0"]
 
 [project.optional-dependencies]
-dev = ["pytest>=7", "matplotlib>=3.7"]   # matplotlib: the quickstart notebook
+dev = ["pytest>=7", "plotly>=5.15", "nbformat>=4.2"]   # plotly, nbformat: the quickstart notebook
 
 [tool.setuptools]
 packages = ["digate"]
