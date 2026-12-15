@@ -1,13 +1,5 @@
 {
- "variants": {
-  "columns": [
-   "am_pathogenicity",
-   "esm_llr_masked",
-   "esm_site_entropy",
-   "esm_pllr",
-   "spliceai_ds_max",
-   "cadd_raw"
-  ],
+ "values": {
   "mean": [
    -1.4397801334207387,
    0.8869245418040294,
@@ -25,14 +17,7 @@
    1.5262362036640977
   ]
  },
- "genes": {
-  "columns": [
-   "ispp_ad",
-   "ispp_ar",
-   "ispp_xl",
-   "hipred",
-   "rvis"
-  ],
+ "gene_values": {
   "mean": [
    -3.3367752579439496,
    -1.8507683695076744,
@@ -48,12 +33,7 @@
    0.9389990733227148
   ]
  },
- "pairs": {
-  "columns": [
-   "bioldist",
-   "bpo_sim",
-   "kg_dist"
-  ],
+ "pair_values": {
   "mean": [
    2.4826207734947556,
    -3.283803144873154,
