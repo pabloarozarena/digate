@@ -1,4 +1,7 @@
 # DiGate
+<p align="center">
+  <img src="digate_architecture.svg" width="900" alt="DiGate Architecture">
+</p>
 
 DiGate ranks the candidate digenic combinations among a patient's rare variants. A candidate takes one or two
 variants of a gene A and one or two variants of a gene B. DiGate scores it as
@@ -18,8 +21,8 @@ variants of one digenic combination from OLIDA, the oligogenic disease database.
 ```
 digate/
 ├── digate/
-│   ├── features.py   fixed transforms of the 14 features, presence bits, standardization, patients, cohort files
-│   ├── model.py      VariantEncoder, SetPool, GeneTransformer, the two heads and the soft AND
+│   ├── features.py   fixed transforms of the 14 features, standardization, patients and candidates, cohort files
+│   ├── model.py      variant encoder, gated pooling, gene self-attention, the two heads and the soft AND
 │   ├── predict.py    ensemble of the 15 checkpoints, listwise normalization, p(A) / p(B) / p_pair
 │   └── train.py      training: one round or the 5-fold cross-validation, with or without pre-training
 ├── checkpoints/      R1..R5 × seed0..2: model.pt, plus standardizer.json per round
@@ -59,7 +62,8 @@ ensemble.rank(patient)
 
 The inputs of a new patient are:
 
-* `genes`: gene symbols, each one of the 786 genes; any other gene raises an error.
+* `genes`: gene symbols, each one of the 786 genes; any other gene raises an error. The variants must fall in at
+  least two genes, or there is no candidate to rank.
 * `keys`: `chrom:pos:ref:alt` on GRCh38.
 * `zygosity`: `Heterozygous`, `Homozygous` or `Hemizygous`.
 * `scores`: an array of shape (variants, 6) with the raw scores below, NaN where a tool gives none.
@@ -106,7 +110,7 @@ The network has 7,443 parameters, with d = 16 ([`digate/model.py`](digate/model.
 
 1. **Variant encoder.** Each variant is a small set of tokens: its zygosity, then one token per tool (AlphaMissense,
    ESM2, SpliceAI, CADD). One transformer layer reads them. A tool without values is masked out of the attention.
-2. **Gene transformer.** Gated attention pooling builds a gene vector from all its variants and a side vector from
+2. **Genes.** Gated attention pooling builds a gene vector from all its variants and a side vector from
    the one or two variants a candidate takes. The gene features are added to the gene vectors, then one layer of
    self-attention runs over the patient's genes.
 3. **Heads.** A shared head gives p(A) and p(B). A pair head gives p_pair from [A + B, |A − B|, A ⊙ B] and the pair
@@ -138,14 +142,89 @@ standardization of its round.
 Every patient of F1–F5, including the demo patients, was in the training set of 12 of the 15 models. For an honest
 estimate on these patients, use only the round that held them out, e.g. `Ensemble.load(rounds=["R1"])` for F1.
 
-The weights are those of the study's runs. Two module names changed for this package: `patient.*` became
-`genes.layers.*` and `patient_norm.*` became `genes.norm.*`. The tensors are unchanged.
+The weights are those of the study's runs. Two module names changed for this package: `patient.0.*` became
+`gene_layer.*` and `patient_norm.*` became `gene_norm.*`. The tensors are unchanged.
+
+## Evaluation
+
+**How a ranking is scored.** Metrics are computed over the candidates of the held-out patients, at two levels: every
+candidate of the patient, over the 786 genes; and only the candidates on the gene pair of the causal combination, for
+the patients that have a competitor there. Candidates labelled −1 (a subset or a superset of the causal combination)
+are left out of every metric. The operating threshold of a model is the score of the k-th highest causal combination,
+k = ⌈0.95 n⌉, which fixes sensitivity at 95%; a candidate at or above it counts as called. At that threshold come the
+false-positive rate per candidate (FPR@95 below, lower is better) and the false positives per patient. Independent of
+it come top-1, top-10 and the median rank of the causal combination, ROC-AUC and PR-AUC; ties take their expected
+value over a random order. Every metric is computed inside one round and then averaged over the five, never over
+candidates of different rounds. The intervals quoted below are percentile intervals of a paired bootstrap that
+resamples the groups of combinations — those sharing a gene pair or a variant — with all their patients, 2,000 draws,
+the same draws for every model.
+
+Thresholds belong on `listwise`, not on `log_score`. The two rank the candidates of one patient alike, but
+`log_score` is not comparable across patients: the cross-validation below gives FPR@95 0.372 with it, against 0.287.
+
+**Cross-validation**, 3,355 patients, mean of the five rounds, every candidate. The two forests are balanced random
+forests of 400 trees that score one candidate at a time, with no patient context: the first on the same features as
+DiGate, which isolates what the set architecture adds; the second on the 14 features of VarCoPP 2.0 (Versbraegen et
+al. 2023), retrained here on the same patients.
+
+| model | FPR@95 | FP per patient | top-1 | top-10 | median rank | ROC-AUC | PR-AUC |
+|---|---|---|---|---|---|---|---|
+| DiGate | 0.287 | 158 | 0.324 | 0.571 | 7.8 | 0.942 | 0.294 |
+| forest, same features | 0.414 | 227 | 0.252 | 0.510 | 11.2 | 0.914 | 0.163 |
+| forest, VarCoPP 2.0 features | 0.500 | 276 | 0.225 | 0.482 | 12.4 | 0.888 | 0.120 |
+
+**Held-out Test**, 935 patients and 187 combinations, read once, after the models, their thresholds, the metrics and
+the strata had been registered. Every other look at it is exploratory.
+
+| model | FPR@95 | FP per patient | top-1 | top-10 | median rank | ROC-AUC | PR-AUC |
+|---|---|---|---|---|---|---|---|
+| DiGate | 0.334 | 181 | 0.153 | 0.412 | 16 | 0.924 | 0.119 |
+| forest, same features | 0.412 | 223 | 0.133 | 0.407 | 16 | 0.903 | 0.071 |
+| forest, VarCoPP 2.0 features | 0.418 | 226 | 0.138 | 0.405 | 18 | 0.892 | 0.045 |
+
+**What the Test supports, and what it does not.** Two hypotheses were registered before it was read: that DiGate has
+a lower false-positive rate than the forest on the same features, and that it ranks the causal combination first more
+often. Neither is confirmed. The difference in FPR@95 is −0.077 [−0.133; +0.168] and the difference in top-1 is
++0.020 [−0.026; +0.076]; both intervals contain 0. Top-1 itself falls from 0.324 in cross-validation to 0.153. One
+group of related combinations holds 710 of the 935 patients and is missing from 36% of the bootstrap draws, which is
+why the intervals on the Test are wide and asymmetric.
+
+Three things do hold. Against the VarCoPP-feature forest, ROC-AUC is +0.032 [+0.012; +0.072] and PR-AUC +0.075
+[+0.029; +0.149]; against the forest on the same features, PR-AUC is +0.048 [+0.003; +0.102]. At the thresholds
+frozen on the cross-validation, DiGate calls fewer false positives at the same sensitivity: 0.321 of the non-causal
+candidates against 0.410 for the forest on the same features (−0.089 [−0.098; −0.041], with a difference in
+sensitivity of 0.000) and against 0.514 for the VarCoPP-feature forest (−0.193 [−0.202; −0.147]). The third is the
+comparison with the published tools, below.
+
+On the causal gene pair alone, DiGate has no advantage: at 95% sensitivity it calls 86% of the competing candidates
+there against 80% for the forest on the same features (+0.061 [0.000; +0.257]), with 0.92 against 0.83 in
+cross-validation. Picking the genes is what the patient context helps with; choosing among the variants of a pair it
+already knows is not.
+
+**Combinations the published tools never saw.** 93 of the 187 combinations are absent from the 2022 OLIDA release on
+which those tools were built; on their 465 patients, every candidate:
+
+| model | FPR@95 | top-1 | median rank | ROC-AUC |
+|---|---|---|---|---|
+| DiGate | 0.368 | 0.135 | 16 | 0.919 |
+| VarCoPP 2.0, as published | 0.694 | 0.055 | 94.5 | 0.703 |
+| DIEP (Yuan et al. 2022) | 0.851 | 0.097 | 25 | 0.785 |
+| ARBOCK without phenotypes (Renaux et al. 2023) | 1.000 | 0.014 | 109.5 | 0.606 |
+
+Against VarCoPP 2.0 as published, top-1 is +0.081 [+0.029; +0.164] and ROC-AUC +0.215 [+0.084; +0.239]; at the frozen
+thresholds DiGate calls 0.367 of the non-causal candidates against 0.656, at the same sensitivity (−0.289 [−0.301;
+−0.210]). DIEP and ARBOCK score a pair of genes and not its variants, so they give every candidate of a pair the same
+score; DIEP also reads gene annotations that can carry the disease of the combination, which works in its favour.
+
+These numbers come from the study's own evaluation, which is not part of this package: here the cohort and the
+checkpoints reproduce the scores they were computed from, and section 3 of the notebook shows the out-of-fold ranking
+on the demo patients.
 
 ## Training
 
 ```bash
-python -m digate.train --cohort data/demo_cohort.h5 --round R1 --seeds 0       # one round
-python -m digate.train --cohort cohort.h5 --cv --seeds 0 1 2 --device cuda    # the 15 runs of the study
+python -m digate.train --cohort data/demo_cohort.h5 --round R1 --seeds 0    # one round
+python -m digate.train --cohort cohort.h5 --seeds 0 1 2 --device cuda       # all five rounds: the 15 runs of the study
 ```
 
 Training has two stages ([`digate/train.py`](digate/train.py)):
@@ -190,8 +269,8 @@ gives back the study's numbers:
 * **Training.** On CPU with one thread (`OMP_NUM_THREADS=1`), training matches the study's code bit for bit. With
   several threads, or on GPU, some PyTorch kernels add numbers in a varying order, so runs drift apart in the last
   digits. A GPU retraining of round R1 with seed 0 stopped at the same epochs as the original run. On the 740
-  patients of F1 it gave a top-1 rate of 20.0% (the original also 20.0%), a top-5 rate of 32.2% (32.0%) and an MRR
-  of 0.271 (0.271).
+  patients of F1 it gave a top-1 rate of 20.0%, a top-5 rate of 32.0% and an MRR of 0.271, as the original run;
+  its top-10 rate was 39.7% (the original 40.0%).
 
 ## Data and terms
 
