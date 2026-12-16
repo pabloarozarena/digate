@@ -12,6 +12,7 @@ dependencies = ["numpy>=1.24", "torch>=2.0", "h5py>=3.8", "pandas>=2.0"]
 
 [project.optional-dependencies]
 dev = ["pytest>=7", "plotly>=5.15", "nbformat>=4.2"]   # plotly, nbformat: the quickstart notebook
+preprocessing = ["openpyxl>=3.1", "requests>=2.31", "scipy>=1.11", "scikit-learn>=1.3"]   # scripts/preprocessing
 
 [tool.setuptools]
 packages = ["digate"]

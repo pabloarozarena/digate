@@ -29,9 +29,14 @@ digate/
 ├── data/
 │   ├── bio_features_786.h5   gene features (5) and gene-pair features (3) of the 786 genes
 │   └── demo_cohort.h5        25 patients of F1–F5 and 500 ClinVar variants (no Test data)
-├── scripts/build_cohort.py   rebuilds the cohort from OLIDA and 1000 Genomes tables
+├── docs/DATA_LEAKAGE_AND_CIRCULARITY.md   the safeguards against leakage and circularity, their code and tests
+├── scripts/
+│   ├── build_cohort.py       rebuilds the cohort from OLIDA and 1000 Genomes tables
+│   └── preprocessing/        split, simulated patients, ClinVar pre-training set, gene and pair features
 ├── notebooks/DiGate_Quickstart.ipynb
-└── tests/test_digate.py
+└── tests/
+    ├── test_digate.py
+    └── preprocessing/        tests of scripts/preprocessing/ on synthetic data
 ```
 
 ## Installation
@@ -255,6 +260,26 @@ tables and the steps that produce them. The script itself does the following:
 * **Output.** It writes the cohort file read by `load_cohort`.
 
 By default it builds only F1–F5 and reads the genotypes of those parts only.
+
+## Data leakage and circularity
+
+[`scripts/preprocessing/`](scripts/preprocessing/) holds the scripts that built the split, the simulated patients,
+the ClinVar pre-training set and the gene and pair features.
+[`docs/DATA_LEAKAGE_AND_CIRCULARITY.md`](docs/DATA_LEAKAGE_AND_CIRCULARITY.md) explains how they prevent leakage and
+circularity, with the code and the tests that check it. The main safeguards:
+
+* **Split.** Combinations that share a gene pair or a variant are grouped, and no group spans two parts. The
+  individuals are split into disjoint parts, and a patient only receives individuals of its own part.
+* **Pre-training.** The ClinVar set leaves out every OLIDA variant and every variant of the Test individuals; the
+  scripts stop if a variant of a Test patient remains. Pathogenic and benign variants are matched 1:1 on the
+  consequence (scheme M), and each round drops the variants of the fold it evaluates.
+* **Features.** There is no allele frequency, phenotype or label among them. Every transform is fixed, and the
+  standardization is fitted on the training parts of each round.
+* **Networks.** STRING keeps its experimental and curated-database channels only. GO loses NOT, ND and IGI
+  annotations and those citing an OLIDA paper. BOCK loses its OLIDA-combination, disease and phenotype nodes.
+
+Running the scripts needs the study's inputs, which are not distributed. Some of their tests need the
+`preprocessing` extra (`pip install -e ".[preprocessing]"`); without it they are skipped.
 
 ## Reproducibility
 

@@ -7,3 +7,10 @@ dist/
 .pytest_cache/
 .ipynb_checkpoints/
 runs/
+digate.bib
+digate.tex
+Fig/
+# data of scripts/preprocessing under the repository root (common.REPO_DIR): patients and labels, Test included
+/dataset/
+/external/
+/features/
