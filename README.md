@@ -22,6 +22,7 @@ variants of one digenic combination from OLIDA, the oligogenic disease database.
 digate/
 ├── digate/
 │   ├── features.py   fixed transforms of the 14 features, standardization, patients and candidates, cohort files
+│   ├── metrics.py    levels, FPR@95, top-k, ranks, areas, and their paired bootstrap over groups of combinations
 │   ├── model.py      variant encoder, gated pooling, gene self-attention, the two heads and the soft AND
 │   ├── predict.py    ensemble of the 15 checkpoints, listwise normalization, p(A) / p(B) / p_pair
 │   └── train.py      training: one round or the 5-fold cross-validation, with or without pre-training
@@ -31,11 +32,13 @@ digate/
 │   └── demo_cohort.h5        25 patients of F1–F5 and 500 ClinVar variants (no Test data)
 ├── docs/DATA_LEAKAGE_AND_CIRCULARITY.md   the safeguards against leakage and circularity, their code and tests
 ├── scripts/
+│   ├── ablations.py          trains and evaluates the 15 ablations, and writes their tables
 │   ├── build_cohort.py       rebuilds the cohort from OLIDA and 1000 Genomes tables
 │   └── preprocessing/        split, simulated patients, ClinVar pre-training set, gene and pair features
 ├── notebooks/DiGate_Quickstart.ipynb
 └── tests/
     ├── test_digate.py
+    ├── test_ablations.py     the options of the ablations, the metrics and the runner
     └── preprocessing/        tests of scripts/preprocessing/ on synthetic data
 ```
 
@@ -221,9 +224,11 @@ thresholds DiGate calls 0.367 of the non-causal candidates against 0.656, at the
 −0.210]). DIEP and ARBOCK score a pair of genes and not its variants, so they give every candidate of a pair the same
 score; DIEP also reads gene annotations that can carry the disease of the combination, which works in its favour.
 
-These numbers come from the study's own evaluation, which is not part of this package: here the cohort and the
-checkpoints reproduce the scores they were computed from, and section 3 of the notebook shows the out-of-fold ranking
-on the demo patients.
+The numbers above come from the study's own evaluation, which also covers the baselines and the published tools and
+is not part of this package: here the cohort and the checkpoints reproduce the scores they were computed from, and
+section 3 of the notebook shows the out-of-fold ranking on the demo patients.
+[`digate/metrics.py`](digate/metrics.py) holds the metrics and the bootstrap described here, which
+[`scripts/ablations.py`](scripts/ablations.py) applies to the ablations below.
 
 ## Training
 
@@ -246,6 +251,45 @@ The defaults are those of the study: AdamW (lr 10⁻³, weight decay 0.01), earl
 encoder frozen for 2 epochs, then trained at 0.1 × the learning rate. Runs are written in the layout of
 `checkpoints/`, so `Ensemble.load("runs")` reads them. A run on the full cohort takes about a minute on one GPU.
 
+## Ablations
+
+[`scripts/ablations.py`](scripts/ablations.py) retrains DiGate fifteen times, each time changing one thing and
+nothing else, and compares every variant with DiGate on the cross-validation:
+
+```bash
+python scripts/ablations.py train --cohort cohort.h5 --device cuda    # 15 × 5 rounds × 3 seeds = 225 runs
+python scripts/ablations.py evaluate --cohort cohort.h5               # ablations/report.json and tables.md
+```
+
+| ablation | what changes |
+|---|---|
+| `no_bioldist`, `no_bpo_sim`, `no_kg_dist` | one feature of the gene pair is read as absent |
+| `no_pair_features` | all three are |
+| `var_masked_mean` | the variant vector is the mean of its valid tokens instead of the zygosity token |
+| `no_pair_head` | the score is p(A) p(B); the pair features are then not read at all |
+| `no_side_head` | the score is p_pair(A, B) |
+| `loss_only_listwise`, `loss_only_bce` | one term of the loss alone |
+| `loss_bce_0.25`, `loss_bce_0.5`, `loss_bce_2.0` | the weight of the BCE term |
+| `no_clinical_weight` | every patient weighs 1, instead of 1 + FINALmeta |
+| `hard_filter_finalmeta1` | stage 2 trains on the FINALmeta ≥ 1 patients only, weighing 1; the held-out part is whole |
+| `no_pretrain` | stage 1 is skipped |
+
+A pair feature is switched off inside the network, value 0 and presence bit 0, in training and in inference alike, so
+the network reads it as missing rather than as a number. The options that do this live in `DiGate` and in
+`digate.train.Options`; their defaults are the configuration of the checkpoints, to the bit.
+
+`train` writes a run per ablation, round and seed under `ablations/`, in the layout of `checkpoints/`, and skips a run
+whose `config.json` is already there, so it can be stopped and started again. `evaluate` scores the held-out part of
+every round with the three seeds of that round, exactly as DiGate is scored, and writes the values of every variant,
+its paired differences from DiGate with 95% intervals, the same differences in the strata that the cohort file allows
+(combinations unseen by the published tools, and the evidence strata), and the differences on the causal gene pair.
+A row for DiGate without the listwise normalization comes free, from the same scores. Two readings of a difference are
+needed: its interval, and the floor of GPU non-determinism, about 0.002 in FPR@95 — what training the same
+configuration again moves it by.
+
+Running the ablations needs the study's cohort, which is not distributed; on `data/demo_cohort.h5` the commands run
+end to end, on 25 patients, which says nothing about the model.
+
 ## Building the cohort
 
 [`scripts/build_cohort.py`](scripts/build_cohort.py) makes the simulated patients from the study's tables of OLIDA
@@ -257,7 +301,9 @@ tables and the steps that produce them. The script itself does the following:
   their positions, and has the right sex for hemizygous and chrX variants.
 * **Candidates and labels.** It enumerates every candidate and labels it: 1 for the inserted combination, −1 for a
   subset or a superset of it, 0 for any other.
-* **Output.** It writes the cohort file read by `load_cohort`.
+* **Output.** It writes the cohort file read by `load_cohort`. When the table of combinations has them, it carries
+  over the group of linked combinations, whether the published tools had seen the combination and the OLIDA
+  sub-scores: the evaluation of the ablations uses the group as the unit of its bootstrap and the rest for its strata.
 
 By default it builds only F1–F5 and reads the genotypes of those parts only.
 

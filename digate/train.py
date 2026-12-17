@@ -19,15 +19,17 @@ Both stages keep the weights of the epoch with the lowest validation loss and st
     python -m digate.train --cohort data/demo_cohort.h5 --round R1 --seeds 0
     python -m digate.train --cohort cohort.h5 --seeds 0 1 2 --device cuda          # all five rounds
 
-Writes <out>/<round>/standardizer.json and <out>/<round>/seed<seed>/{model.pt, history.json}, the layout of
-checkpoints/.
+Writes <out>/<round>/standardizer.json and <out>/<round>/seed<seed>/{model.pt, history.json, config.json}, the layout
+of checkpoints/ (which predates config.json and reads as the defaults).
+
+Options holds what the ablations change (scripts/ablations.py); its defaults are the training above.
 """
 
 import argparse
 import copy
 import json
 import math
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 import h5py
@@ -44,6 +46,34 @@ LR, WEIGHT_DECAY, GRAD_CLIP, PATIENCE = 1e-3, 0.01, 1.0, 5        # both stages
 S1_BATCH, S1_VAL_FRACTION, TOKEN_DROPOUT = 256, 0.1, 0.5           # stage 1
 BATCH_PATIENTS, WARMUP_EPOCHS, ENCODER_LR_MULT = 16, 2, 0.1       # stage 2
 PROTEIN_COLUMNS = [0, 1, 2, 3]       # the AlphaMissense and ESM2 columns of the variant values
+
+
+@dataclass
+class Options:
+    """What an ablation changes in the training; the defaults are the training of the module docstring.
+
+        listwise_weight  the weight of the listwise cross-entropy (0 leaves the BCE alone)
+        bce_weight       the weight of the mean BCE of the candidates (0 leaves the listwise CE alone)
+        clinical_weight  True: a patient weighs 1 + FINALmeta over the mean of the training patients; False: every
+                         patient weighs 1
+        min_finalmeta    stage 2 leaves out the training and inner patients whose FINALmeta is below it (0: none);
+                         the standardization, stage 1 and the evaluated part do not change
+        network          the options of the network (digate.model.DiGate)
+
+    The loss of the inner fold uses the same weights."""
+
+    listwise_weight: float = 1.0
+    bce_weight: float = 1.0
+    clinical_weight: bool = True
+    min_finalmeta: float = 0.0
+    network: dict = field(default_factory=dict)
+
+    def __post_init__(self):
+        if not (self.listwise_weight >= 0 and self.bce_weight >= 0 and self.listwise_weight + self.bce_weight > 0):
+            raise ValueError("listwise_weight and bce_weight must be >= 0 and not both 0")
+        if not self.min_finalmeta >= 0:
+            raise ValueError("min_finalmeta must be >= 0")
+        DiGate(**self.network)      # the options of the network are checked here, before any training
 
 
 @dataclass
@@ -163,14 +193,20 @@ def balanced_bce(encoder: VariantEncoder, head: nn.Linear, val: ClinVar, std: St
     return float(np.mean([bce[val.label == c].mean() for c in (0, 1)]))
 
 
+def patient_weights(batch: Batch, clinical: bool) -> torch.Tensor:
+    """The weight of every patient of the batch: 1 + FINALmeta, or 1 for every patient."""
+    return batch.weight if clinical else torch.ones_like(batch.weight)
+
+
 def finetune(model: DiGate, train: list[Patient], inner: list[Patient], std: Standardizer, rng: np.random.Generator,
-             pretrained: bool, device, max_epochs: int, log) -> list[dict]:
+             pretrained: bool, device, max_epochs: int, log, options: Options | None = None) -> list[dict]:
     """Stage 2. The network ends with the weights of its best epoch on the inner fold."""
+    o = options or Options()
     rest = [p for name, p in model.named_parameters() if not name.startswith("encoder.")]
     encoder_lr = LR * (ENCODER_LR_MULT if pretrained else 1.0)
     opt = torch.optim.AdamW([{"params": rest, "lr": LR},
                              {"params": list(model.encoder.parameters()), "lr": encoder_lr}], weight_decay=WEIGHT_DECAY)
-    scale = float(np.mean([1.0 + p.finalmeta for p in train]))         # the patient weights get mean 1
+    scale = float(np.mean([1.0 + p.finalmeta for p in train])) if o.clinical_weight else 1.0   # weights get mean 1
     history, best, best_epoch, best_state = [], math.inf, 0, None
     for epoch in range(1, max_epochs + 1):
         frozen = pretrained and epoch <= WARMUP_EPOCHS
@@ -180,9 +216,10 @@ def finetune(model: DiGate, train: list[Patient], inner: list[Patient], std: Sta
         for i in range(0, len(order), BATCH_PATIENTS):
             batch = collate([train[j] for j in order[i:i + BATCH_PATIENTS]], std, device)
             ce, bce = patient_losses(model(batch), batch)
-            loss = (batch.weight / scale * (ce + bce)).sum() / len(batch.weight)
+            weight = patient_weights(batch, o.clinical_weight)
+            loss = (weight / scale * (o.listwise_weight * ce + o.bce_weight * bce)).sum() / len(weight)
             losses.append(step(opt, loss, model.parameters()))
-        val_loss = inner_loss(model, inner, std, device)
+        val_loss = inner_loss(model, inner, std, device, o)
         history.append({"epoch": epoch, "frozen_encoder": frozen, "loss": float(np.mean(losses)),
                         "val_loss": val_loss})
         log({"stage": 2, **history[-1]})
@@ -196,30 +233,40 @@ def finetune(model: DiGate, train: list[Patient], inner: list[Patient], std: Sta
 
 
 @torch.no_grad()
-def inner_loss(model: DiGate, patients: list[Patient], std: Standardizer, device) -> float:
-    """The loss of the patients without dropout: sum of (1 + FINALmeta) (CE + BCE) over the sum of the weights."""
+def inner_loss(model: DiGate, patients: list[Patient], std: Standardizer, device,
+               options: Options | None = None) -> float:
+    """The loss of the patients without dropout: sum of (1 + FINALmeta) (CE + BCE) over the sum of the weights, with
+    the weights of the training."""
+    o = options or Options()
     model.eval()
     num = den = 0.0
     for i in range(0, len(patients), BATCH_PATIENTS):
         batch = collate(patients[i:i + BATCH_PATIENTS], std, device)
         ce, bce = patient_losses(model(batch), batch)
-        num += float((batch.weight * (ce + bce)).sum())
-        den += float(batch.weight.sum())
+        weight = patient_weights(batch, o.clinical_weight)
+        num += float((weight * (o.listwise_weight * ce + o.bce_weight * bce)).sum())
+        den += float(weight.sum())
     return num / den
 
 
 def run_round(patients: list[Patient], clinvar: ClinVar | None, round_name: str, seed: int = 0,
               pretraining: bool = True, max_epochs: int = 30, s1_max_epochs: int = 50, device="cpu",
-              log=print) -> tuple[DiGate, Standardizer, dict]:
-    """Both stages on a round: the model, its standardizer and its history."""
+              log=print, options: Options | None = None) -> tuple[DiGate, Standardizer, dict]:
+    """Both stages on a round: the model, its standardizer and its history. With options.min_finalmeta the patients
+    below it leave stage 2 after the standardization is fitted, so that it stays the one of the round."""
+    o = options or Options()
     held_out = ROUNDS[round_name]
     parts = [part for part in ROUNDS.values() if part != held_out]
     take = lambda names: [p for p in patients if p.part in names]
     train, inner, evaluated = take(parts[1:]), take(parts[:1]), take([held_out])
     std = Standardizer.fit(take(parts))
+    if o.min_finalmeta > 0:
+        train, inner = ([p for p in ps if p.finalmeta >= o.min_finalmeta] for ps in (train, inner))
+        if not train or not inner:
+            raise ValueError(f"no training or inner patient with FINALmeta >= {o.min_finalmeta}")
     r = list(ROUNDS).index(round_name)
     torch.manual_seed(seed)
-    model = DiGate().to(device)
+    model = DiGate(**o.network).to(device)
     history = {"stage1": [], "stage2": []}
     if pretraining:
         rng = np.random.default_rng([seed, r, 1])
@@ -227,17 +274,22 @@ def run_round(patients: list[Patient], clinvar: ClinVar | None, round_name: str,
         history["stage1"] = pretrain(model.encoder, *split_clinvar(variants, rng), std, rng, device, s1_max_epochs,
                                      log)
     history["stage2"] = finetune(model, train, inner, std, np.random.default_rng([seed, r, 2]), pretraining, device,
-                                 max_epochs, log)
+                                 max_epochs, log, o)
     return model, std, history
 
 
-def save_run(out, round_name: str, seed: int, model: DiGate, std: Standardizer, history: dict) -> Path:
-    """Writes a run in the layout of checkpoints/; returns its folder."""
+def save_run(out, round_name: str, seed: int, model: DiGate, std: Standardizer, history: dict,
+             pretraining: bool = True, options: Options | None = None) -> Path:
+    """Writes a run in the layout of checkpoints/, config.json last, so that a folder with it is a finished run;
+    returns its folder."""
     run = Path(out) / round_name / f"seed{seed}"
     run.mkdir(parents=True, exist_ok=True)
     std.save(run.parent / "standardizer.json")
     torch.save({k: v.cpu() for k, v in model.state_dict().items()}, run / "model.pt")
     (run / "history.json").write_text(json.dumps(history, indent=1))
+    config = {"round": round_name, "seed": seed, "pretraining": pretraining,
+              "options": asdict(options or Options()), "network": model.options}
+    (run / "config.json").write_text(json.dumps(config, indent=1))
     return run
 
 
@@ -257,7 +309,7 @@ def main(argv=None) -> None:
         for seed in args.seeds:
             model, std, history = run_round(patients, clinvar, round_name, seed, not args.no_pretrain,
                                             device=args.device, log=log)
-            print(f"saved {save_run(args.out, round_name, seed, model, std, history)}")
+            print(f"saved {save_run(args.out, round_name, seed, model, std, history, not args.no_pretrain)}")
 
 
 if __name__ == "__main__":

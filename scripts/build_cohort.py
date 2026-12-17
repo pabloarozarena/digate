@@ -10,7 +10,8 @@ combination (the positive).
 
 Input tables (tab-separated, with a header; lists inside a field joined by ";"):
   positives.tsv            olida_id; variant_genes, variant_keys, zygosities, consequences (one item per variant);
-                           FINALmeta (OLIDA evidence score); part (F1-F5 or Test); included (1 = used)
+                           FINALmeta (OLIDA evidence score); part (F1-F5 or Test); included (1 = used). The columns
+                           of EXTRA are optional: the evaluation reads them for its bootstrap and its strata
   individuals.tsv          sample, sex (M/F), excluded (not empty = never used), part
   genotypes.tsv            sample, key, zygosity: every rare variant of every individual
   background_variants.tsv  key, gene, consequence, eligible (1 = passes the clinical filter)
@@ -49,6 +50,11 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))     # the repositor
 from digate.features import VARIANT_COLUMNS, ZYGOSITY, enumerate_candidates  # noqa: E402
 
 PAR = ((10001, 2781479), (155701383, 156030895))     # pseudo-autosomal regions of chrX, GRCh38
+# Columns of positives.tsv that the cohort file carries over when it has them, as one value per patient: the group
+# of linked combinations (the unit of the bootstrap), whether published tools had seen the combination, and the
+# OLIDA sub-scores from which the evidence is recomputed without its variant-level part (digate.metrics).
+EXTRA = {"group": "group", "seen": "seen", "fam_manual": "FAMmanual", "stat_meta": "STATmeta",
+         "gene_meta": "GENEmeta"}
 
 
 def read_tsv(path) -> list[dict[str, str]]:
@@ -108,7 +114,8 @@ def build(positives, individuals, genotypes, background, scores, parts) -> list[
             gene, key, zygosity, consequence = (list(x) for x in zip(*variants))
             candidates = enumerate_candidates(gene, key)
             inserted = {(g, kk) for g, kk, _, _ in positive}
-            patients.append({"patient_id": f"{row['olida_id']}_P{k}", "part": row["part"],
+            patients.append({**{name: row[column] for name, column in EXTRA.items() if column in row},
+                             "patient_id": f"{row['olida_id']}_P{k}", "part": row["part"],
                              "finalmeta": float(row["FINALmeta"]), "gene": gene, "key": key,
                              "consequence": consequence, "zygosity": np.array([ZYGOSITY[z] for z in zygosity]),
                              "scores": np.array([scores[gk] for gk in zip(gene, key)]), "sides": candidates,
@@ -127,6 +134,13 @@ def write_cohort(path, patients: list[dict], clinvar: dict | None = None) -> Non
         f.create_dataset("patients/patient_id", data=[p["patient_id"] for p in patients], dtype=text)
         f.create_dataset("patients/part", data=[p["part"] for p in patients], dtype=text)
         f.create_dataset("patients/finalmeta", data=[p["finalmeta"] for p in patients], dtype=np.float64)
+        for name in EXTRA:                                   # group as text, the others as small integers
+            if name in patients[0]:
+                values = [p[name] for p in patients]
+                if name == "group":
+                    f.create_dataset("patients/group", data=values, dtype=text)
+                else:
+                    f.create_dataset(f"patients/{name}", data=np.array(values, dtype=np.int8))
         f.create_dataset("patients/var_offsets", data=offsets("key"))
         f.create_dataset("patients/cand_offsets", data=offsets("label"))
         for name in ("gene", "key", "consequence"):
